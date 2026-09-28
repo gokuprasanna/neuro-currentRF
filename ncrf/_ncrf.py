@@ -324,3 +324,137 @@ def get_scaling(
     else:
         scales = [(sum((s ** 2).sum('time') for s in trials) / n) ** 0.5 for trials in stim_trials]
     return means, scales
+
+
+# =============================================================================
+# NEW: additive extension -- a top-level convenience function mirroring
+# fit_ncrf, for the fast-gamma solver. Nothing above this line was
+# modified. This necessarily duplicates fit_ncrf's data-preparation
+# boilerplate (see note in the module-level docstring below) since that
+# logic can't be factored out of fit_ncrf without editing it.
+# =============================================================================
+ 
+from ._model import ExtendedNCRF  # new import, additive
+ 
+ 
+def fit_ncrf_fast_gamma(
+        meg: MegInput,
+        stim: TrialStimulusInput,
+        lead_field: NDVar,
+        noise: mne.Covariance | NDVar | np.ndarray,
+        tstart: float | Sequence[float] = 0,
+        tstop: float | Sequence[float] = 0.5,
+        nlevels: int = 1,
+        n_iter: int = 10,
+        n_iterc: int = 10,
+        n_iterf: int = 100,
+        normalize: bool | str = False,
+        in_place: bool = False,
+        mu: MuInput = 'auto',
+        tol: float = 1e-3,
+        verbose: bool = False,
+        n_splits: int = 3,
+        n_workers: int | None = None,
+        use_ES: bool = False,
+        basis_std: float = 0.0085,
+        do_post_normalization: bool = True,
+        store_theta: bool = False,
+        store_gamma: bool = False,
+        store_sigma_b: bool = False,
+) -> NCRFResult:
+    r"""Same as :func:`fit_ncrf`, but using the Woodbury-accelerated Gamma
+    update (:meth:`ExtendedNCRF.fit_fast_gamma`) for the final fit at the
+    chosen ``mu``, instead of the standard Champagne update
+    (:meth:`NCRF.fit`). All parameters are identical to :func:`fit_ncrf`;
+    see its docstring for full documentation.
+ 
+    NOTE ON DUPLICATION: everything below down to the final call is an
+    unavoidable copy of fit_ncrf's own data-preparation logic -- it can't
+    be shared without editing fit_ncrf to extract it into a helper, which
+    was intentionally avoided here. If/when editing the original file
+    becomes acceptable, factor the block between "make meg/stim
+    representation uniform" and "estimator = NCRF(...)" out of fit_ncrf
+    into a shared `_prepare_fit(...)` helper, and have both fit_ncrf and
+    this function call it -- that removes this duplication entirely.
+    """
+    meg_trials = []
+    stim_trials = []
+    if isinstance(meg, NDVar):
+        meg_list = [meg]
+        stim_list = [stim]
+    elif isinstance(meg, collections.abc.Sequence):
+        if len(stim) != len(meg):
+            raise ValueError(f"{meg=}, {stim=}: different length")
+        meg_list = list(meg)
+        stim_list = list(stim)
+    else:
+        raise TypeError(f"meg={meg!r}")
+    stim_is_single = None
+    for meg_chunk, stim_chunk in zip(meg_list, stim_list):
+        if meg_chunk.has_case:
+            n_trials = len(meg_chunk)
+            meg_trials.extend(meg_chunk)
+        else:
+            n_trials = 0
+            meg_trials.append(meg_chunk)
+ 
+        if stim_is_single is None:
+            stim_is_single = isinstance(stim_chunk, NDVar)
+        elif stim_is_single != isinstance(stim_chunk, NDVar):
+            raise ValueError(f"{stim=}: inconsistent element types (NDVar/list)")
+ 
+        if stim_is_single:
+            stim_chunk = [stim_chunk]
+ 
+        if n_trials:
+            if not all(s.has_case and len(s) == n_trials for s in stim_chunk):
+                raise ValueError(f"{meg=}, {stim=}: inconsistent number of cases")
+            stim_trials.extend(zip(*stim_chunk))
+        else:
+            if any(s.has_case for s in stim_chunk):
+                raise ValueError(f"{meg=}, {stim=}: inconsistent case dimensions")
+            stim_trials.append(stim_chunk)
+ 
+    if normalize is False:
+        s_baseline, s_scale = None, None
+    elif normalize is True:
+        normalize = 'l2'
+        s_baseline, s_scale = get_scaling(stim_trials, normalize)
+    elif isinstance(normalize, str):
+        if normalize not in ('l1', 'l2'):
+            raise ValueError(f"{normalize=}, need bool or 'l1' or 'l2'")
+        s_baseline, s_scale = get_scaling(stim_trials, normalize)
+    else:
+        raise TypeError(f"{normalize=}, need bool or str")
+ 
+    ds = RegressionData.from_data(
+        meg_trials, stim_trials, tstart, tstop, nlevels,
+        s_baseline, s_scale, stim_is_single, basis_std=basis_std,
+        in_place=in_place, post_normalize=do_post_normalization,
+    )
+ 
+    noise_cov = _handle_noise_channels(noise, ds.sensor_dim)
+ 
+    if isinstance(mu, (tuple, list, np.ndarray)):
+        if len(mu) > 1:
+            mus = mu
+            do_crossvalidation = True
+        else:
+            mus = None
+            do_crossvalidation = False
+    elif isinstance(mu, float):
+        mus = None
+        do_crossvalidation = False
+    elif mu == 'auto':
+        mus = 'auto'
+        do_crossvalidation = True
+    else:
+        raise ValueError(f"invalid {mu=}, supports tuple, list, np.ndarray or scalar float optionally, may be left 'auto' if not sure")
+ 
+    if lead_field.get_dim('sensor') != ds.sensor_dim:
+        lead_field = lead_field.sub(sensor=ds.sensor_dim)
+ 
+    estimator = ExtendedNCRF(lead_field, noise_cov, n_iter=n_iter, n_iterc=n_iterc, n_iterf=n_iterf)
+    return estimator.fit_fast_gamma(ds, mu, do_crossvalidation, tol, verbose, mus=mus, n_splits=n_splits,
+                         n_workers=n_workers, use_ES=use_ES, compute_explained_variance=True,
+                         store_theta=store_theta, store_gamma=store_gamma, store_sigma_b=store_sigma_b)

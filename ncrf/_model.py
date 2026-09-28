@@ -431,3 +431,80 @@ class NCRFResult:
             - ``'l2/mu'``: The local minimum in the l2 error with smallest mu
         """
         return select_best_mu(self._cv_results, criterion)
+
+
+# =============================================================================
+# NEW: additive extension -- an NCRF subclass that knows how to use
+# ExtendedSolver's alternative methods. Nothing above this line was
+# modified. Inherits __init__, __repr__, fit, _select_mu from NCRF
+# UNCHANGED; overriding _new_solver here only affects ExtendedNCRF
+# instances, never the original NCRF class or its instances.
+# =============================================================================
+ 
+from ._solver import ExtendedSolver  # new import, additive
+ 
+ 
+class ExtendedNCRF(NCRF):
+    """Drop-in extension of :class:`NCRF` for trying alternative
+    optimization methods, paired with :class:`ExtendedSolver`. Everything
+    on :class:`NCRF` still works identically (inherited); this class adds
+    one new `fit_*` method per alternative technique, mirroring
+    :meth:`NCRF.fit`'s outer structure but calling the matching
+    :class:`ExtendedSolver` method instead of :meth:`Solver.run`.
+ 
+    Regularization-parameter selection (``do_crossvalidation`` / ``mu=
+    'auto'``) still goes through the existing, unmodified
+    :meth:`NCRF._select_mu` -- candidate values of ``mu`` are evaluated
+    with the standard solver, exactly as in :meth:`NCRF.fit`. Only the
+    *final* fit at the chosen ``mu`` uses the alternative method. This
+    keeps mu-selection identical to :meth:`NCRF.fit` while still getting
+    the benefit where it matters: the final, full fit.
+    """
+ 
+    def _new_solver(self) -> ExtendedSolver:
+        return ExtendedSolver(self.forward, self.n_iter, self.n_iterc, self.n_iterf)
+ 
+    def fit_fast_gamma(
+            self,
+            data: RegressionData,
+            mu: MuArg = 'auto',
+            do_crossvalidation: bool = False,
+            tol: float = 1e-5,
+            verbose: bool = False,
+            use_ES: bool = False,
+            mus: MusArg = None,
+            n_splits: int = None,
+            n_workers: int = None,
+            compute_explained_variance: bool = False,
+            accept_whitening: bool = False,
+            store_theta: bool = False,
+            store_gamma: bool = False,
+            store_sigma_b: bool = False,
+    ) -> NCRFResult:
+        """Same as :meth:`NCRF.fit`, but the final fit at the chosen ``mu``
+        uses :meth:`ExtendedSolver.run_fast_gamma` (Woodbury-accelerated
+        Gamma update) instead of :meth:`Solver.run`. See :meth:`NCRF.fit`
+        for full parameter documentation.
+        """
+        if data.is_whitened:
+            if not accept_whitening:
+                raise ValueError("data is already whitened; pass accept_whitening=True to accept it")
+        else:
+            data = data.whiten(self.forward.whitening_filter)
+ 
+        history = FitHistory(store_theta=store_theta, store_gamma=store_gamma, store_sigma_b=store_sigma_b)
+        mu, cv_results = self._select_mu(data, mu, do_crossvalidation, mus, tol, n_splits, n_workers, use_ES)
+ 
+        solver = self._new_solver()  # an ExtendedSolver, via the override above
+        solver.run_fast_gamma(data, mu, tol, history, verbose)
+        model = NCRFModel._from_solver(solver, data)
+ 
+        residual = model.eval_obj(data)
+        explained_var = model.explained_variance(data)
+        voxelwise = model.voxelwise_explained_variance(data) if compute_explained_variance else None
+ 
+        return NCRFResult(
+            model, explained_var=explained_var, voxelwise_explained_variance=voxelwise,
+            residual=residual, history=history, cv_results=cv_results,
+        )
+ 

@@ -7,7 +7,7 @@ import pickle
 from eelbrain import set_time, set_tmin
 import numpy as np
 
-from ncrf import fit_ncrf, NCRFModel
+from ncrf import fit_ncrf, fit_ncrf_fast_gamma, NCRFModel
 from ncrf.tests.fetch import load
 
 from eelbrain import Categorial, concatenate
@@ -113,6 +113,26 @@ def test_ncrf_fit_history():
     assert len(result.history.gamma) == len(result.history.theta)
     assert len(result.history.sigma_b) == len(result.history.theta)
     assert all(theta.shape == result.model.theta.shape for theta in result.history.theta)
+
+
+def test_ncrf_fast_gamma():
+    meg = load('meg').sub(time=(0, 5))
+    stim = load('stim').sub(time=(0, 5))
+    fwd = load('fwd_sol')
+    emptyroom = load('emptyroom')
+
+    result = fit_ncrf_fast_gamma(
+        meg, stim, fwd, emptyroom, tstop=0.2, normalize='l1', mu=0.0019444,
+        n_iter=2, n_iterc=2, n_iterf=5, do_post_normalization=False,
+        store_theta=True, store_gamma=True, store_sigma_b=True,
+    )
+
+    assert isinstance(result.model, NCRFModel)
+    assert np.isfinite(result.residual)
+    assert np.isfinite(result.explained_var)
+    assert len(result.history.theta) >= 1
+    assert len(result.history.gamma) == len(result.history.theta)
+    assert len(result.history.sigma_b) == len(result.history.theta)
 
 
 def test_ncrf_shifted_nonzero_lags():

@@ -149,3 +149,54 @@ def compute_gamma(z: FloatArray, x: FloatArray, dc: int) -> FloatArray | float:
         return gamma
     else:
         return _compute_gamma_i(z, x)
+
+ 
+# =============================================================================
+# NEW: additive extension -- alternative Gamma-update kernels.
+# Nothing above this line was modified. See _solver.py's ExtendedSolver for
+# where this is used, and the project discussion for the numeric validation
+# (Woodbury update checked against direct re-inversion to machine precision,
+# for both dc=1 and dc=3) performed before this was added.
+# =============================================================================
+ 
+def woodbury_rank_update_inv(
+        Sigma_inv: FloatArray,
+        L: FloatArray,
+        delta: FloatArray,
+) -> FloatArray:
+    """Update ``Sigma_inv = inv(Sigma)`` for a rank-``dc`` change
+    ``Sigma_new = Sigma + L @ delta @ L.T``, without recomputing the
+    inverse from scratch, via the Woodbury matrix identity::
+ 
+        (A + U C V)^-1 = A^-1 - A^-1 U (C^-1 + V A^-1 U)^-1 V A^-1
+ 
+    with ``A = Sigma`` (old), ``U = L``, ``V = L.T``, ``C = delta``.
+ 
+    Parameters
+    ----------
+    Sigma_inv
+        Current inverse, i.e. ``inv(Sigma)`` *before* the update.
+    L
+        (N, dc) block of the (whitened) lead field for the one source
+        whose covariance contribution is changing.
+    delta
+        (dc, dc) change in that source's covariance, ``gamma_new - gamma_old``.
+ 
+    Returns
+    -------
+    FloatArray
+        ``inv(Sigma + L @ delta @ L.T)``.
+ 
+    Notes
+    -----
+    Falls back to direct re-inversion if ``delta`` is (numerically)
+    singular, since the Woodbury formula needs ``delta`` to be invertible.
+    """
+    AinvU = Sigma_inv @ L  # (N, dc)
+    try:
+        inner = np.linalg.inv(delta) + L.T @ AinvU
+        inner_inv = np.linalg.inv(inner)
+    except np.linalg.LinAlgError:
+        Sigma_new = np.linalg.inv(Sigma_inv) + L @ delta @ L.T
+        return np.linalg.inv(Sigma_new)
+    return Sigma_inv - AinvU @ inner_inv @ AinvU.T

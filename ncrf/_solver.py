@@ -426,3 +426,198 @@ def find_mu_range(gradient: FloatArray, p: float = 99.0) -> FloatArray:
     """Regularization grid spanning two decades up to the gradient's p-th percentile."""
     hi = log10(np.percentile(gradient, p))
     return np.logspace(hi - 2, hi, 7)
+
+
+# =============================================================================
+# NEW: additive extension -- alternative solvers, as a subclass. Nothing
+# above this line was modified. Inherits __init__, _initialize, _construct_f,
+# gradient, _residual from Solver UNCHANGED. Each new optimization method
+# this project tries becomes one new method here, alongside _solve_fast_ml --
+# not a change to Solver itself.
+# =============================================================================
+ 
+from ._linalg import woodbury_rank_update_inv  # new import, additive
+ 
+ 
+class ExtendedSolver(Solver):
+    """Drop-in extension of :class:`Solver` for trying alternative
+    optimization methods. Every method already on :class:`Solver` works
+    identically here (inherited, not reimplemented); this class only ADDS
+    new methods, one per alternative technique, so :class:`Solver` itself
+    never needs to change as new methods are tried.
+ 
+    Currently adds:
+    - :meth:`_solve_fast_ml` / :meth:`run_fast_gamma` -- Woodbury-accelerated
+      Champagne update (see project discussion for the derivation and
+      numeric validation).
+ 
+    To add another optimization method later: add one more method here
+    (e.g. `_solve_mackay` / `run_mackay_gamma`), following the same shape --
+    never touch :class:`Solver` or the methods already added here.
+    """
+ 
+    def _solve_fast_ml(
+            self,
+            data: RegressionData,
+            theta: FloatArray,
+            n_iterc: int | None = None,
+    ) -> None:
+        """Faster alternative to :meth:`Solver._solve` (same Champagne
+        algorithm, same :func:`compute_gamma` update rule, called
+        identically and unmodified -- only *how* ``sigma_b`` and its
+        inverse are maintained across the per-source sweep changes).
+ 
+        :meth:`Solver._solve` rebuilds ``sigma_b`` from scratch and
+        refactorizes it (a fresh Cholesky solved against the *entire* lead
+        field) at the start of every one of the ``n_iterc`` Champagne
+        sub-iterations, even though only one source's ``gamma[i]`` changes
+        at a time within the per-source loop. This method instead
+        maintains ``sigma_b`` and ``sigma_b_inv`` incrementally: after each
+        source's ``gamma[i]`` update, both are refreshed with a cheap
+        rank-``dc`` (Woodbury) update instead of a full O(N^3)
+        recomputation -- exact, not an approximation (verified numerically
+        against direct recomputation; see project discussion). Also more
+        "sequential" (Gauss-Seidel-style) than :meth:`Solver._solve`'s
+        batch (Jacobi-style) sweep: each source's update immediately
+        benefits from the most current information about every other
+        source's covariance contribution.
+ 
+        Same inputs/outputs as :meth:`Solver._solve`: leaves
+        ``self.Gamma[key]`` / ``self.Sigma_b[key]`` populated; the two
+        methods should converge to the same fixed point, though per-
+        iteration trajectories can differ slightly due to the sequential
+        vs. batch update order.
+        """
+        logger = logging.getLogger('Champagne-fast')
+        if self.forward.space:
+            dc = len(self.forward.space)
+        else:
+            dc = 1
+ 
+        if n_iterc is None:
+            n_iterc = self.n_iterc
+ 
+        logger.debug('Fast (Woodbury) Champagne iterations start:')
+        logger.debug('trial \t time taken')
+        for key, (meg, covariates) in enumerate(data):
+            start = time.time()
+            y = meg - np.dot(np.dot(self.forward.whitened_lead_field, theta), covariates.T)
+            Cb = np.dot(y, y.T)  # empirical data covariance
+ 
+            hi = y.shape[0] - 1
+            lo = max(y.shape[0] - y.shape[1], 0)
+            e, v = linalg.eigh(Cb, subset_by_index=(lo, hi))
+            tol = e[-1] * _R_tol
+            indices = e > tol
+            yhat = v[:, indices] * np.sqrt(e[indices])[None, :]
+ 
+            gamma = copy.deepcopy(self._init_gamma[key])
+            if dc == 1:
+                # compute_gamma() returns a scalar for fixed orientation;
+                # use scalar blocks during updates to avoid singleton axes.
+                gamma = [np.asarray(g).item() for g in gamma]
+            sigma_b = self._init_sigma_b[key].copy()
+            try:
+                sigma_b_factor = linalg.cho_factor(sigma_b, lower=True)
+            except linalg.LinAlgError:
+                # The regular solver supports singular covariances via an
+                # inverse-square-root fallback; preserve that behavior here.
+                super()._solve(data, theta, n_iterc)
+                return
+            sigma_b_inv = linalg.cho_solve(sigma_b_factor, np.eye(sigma_b.shape[0]))
+ 
+            for it in range(n_iterc):
+                for i in range(len(self.forward.source)):
+                    block = self.forward.source_block(i)
+                    lead_block = self.forward.whitened_lead_field[:, block]
+ 
+                    if dc > 1:
+                        # Xi, Zi computed directly from sigma_b_inv --
+                        # exactly equivalent to _solve's Cholesky-based
+                        # lhat/ytilde form (verified numerically; see
+                        # project discussion), just without needing a
+                        # fresh Cholesky of the whole matrix each time.
+                        x = np.dot(gamma[i], np.dot(lead_block.T, np.dot(sigma_b_inv, yhat)))
+                        z = np.dot(lead_block.T, np.dot(sigma_b_inv, lead_block))
+                    else:
+                        x = gamma[i] * np.dot(lead_block.T, np.dot(sigma_b_inv, yhat)).ravel()
+                        z = np.dot(lead_block.T, np.dot(sigma_b_inv, lead_block)).item()
+ 
+                    gamma_old = gamma[i]
+                    gamma[i] = compute_gamma(z, x, dc)  # SAME, unmodified update rule
+ 
+                    if dc > 1:
+                        delta = gamma[i] - gamma_old
+                        changed = np.abs(delta).max() > 1e-14
+                    else:
+                        delta_value = gamma[i] - gamma_old
+                        changed = abs(delta_value) > 1e-14
+ 
+                    if not changed:
+                        continue
+ 
+                    if dc > 1:
+                        sigma_b += lead_block @ delta @ lead_block.T
+                        sigma_b_inv = woodbury_rank_update_inv(sigma_b_inv, lead_block, delta)
+                    else:
+                        sigma_b += delta_value * (lead_block @ lead_block.T)
+                        delta = np.array([[delta_value]])
+                        sigma_b_inv = woodbury_rank_update_inv(sigma_b_inv, lead_block, delta)
+ 
+            self.Gamma[key] = [np.array([[g]]) for g in gamma] if dc == 1 else gamma
+            self.Sigma_b[key] = sigma_b
+            end = time.time()
+            logger.debug(f'{key} \t {end - start}')
+ 
+    def run_fast_gamma(
+            self,
+            data: RegressionData,
+            mu: float,
+            tol: float,
+            history: FitHistory,
+            verbose: bool = False,
+    ) -> None:
+        """Same alternating FASTA/Champagne optimization as :meth:`Solver.run`,
+        using :meth:`_solve_fast_ml` (Woodbury-accelerated Gamma update)
+        instead of :meth:`Solver._solve` for the covariance-estimation step.
+        See :meth:`Solver.run` for parameter documentation.
+        """
+        logger = logging.getLogger(__name__)
+        self.mu = mu
+        self._initialize(data)
+ 
+        if self.forward.space:
+            def g_funct(x): return g_group(x, self.mu)
+            def prox_g(x, t): return proxg_group_opt(x, self.mu * t)
+        else:
+            def g_funct(x): return g(x, self.mu)
+            def prox_g(x, t): return shrink(x, self.mu * t)
+ 
+        theta = self.theta
+        myname = current_process().name
+ 
+        if verbose:
+            iter_o = tqdm(range(self.n_iter))
+        else:
+            iter_o = range(self.n_iter)
+ 
+        logger.debug('process:iteration \t objective value \t %% change (fast gamma)')
+        for i in iter_o:
+            funct, grad_funct = self._construct_f(data)
+            logger.debug(f"Before FASTA:{funct(self.theta)}")
+            Theta = Fasta(funct, g_funct, grad_funct, prox_g, n_iter=self.n_iterf)
+            Theta.learn(theta)
+ 
+            residual = self._residual(theta, Theta.coefs_)
+            history.record(residual=residual)
+            theta = Theta.coefs_
+            self.theta = theta
+            logger.debug(f"After FASTA: {funct(self.theta)}")
+ 
+            if residual < tol:
+                break
+ 
+            self._solve_fast_ml(data, theta)
+            objective = _evaluate_objective(self.forward, self.theta, self.Sigma_b, data)
+            history.record(objective=objective, theta=self.theta, gamma=self.Gamma, sigma_b=self.Sigma_b)
+            logger.debug(f'{myname}:{i} \t {objective} \t {residual * 100} (fast gamma)')

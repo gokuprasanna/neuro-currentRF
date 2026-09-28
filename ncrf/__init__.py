@@ -6,6 +6,6 @@ coordinates input normalization and model fitting, while :class:`NCRF` and
 """
 
 from ._data import RegressionData
-from ._model import NCRF, NCRFModel, NCRFResult
+from ._model import ExtendedNCRF, NCRF, NCRFModel, NCRFResult
 from ._solver import FitHistory
-from ._ncrf import fit_ncrf
+from ._ncrf import fit_ncrf, fit_ncrf_fast_gamma
