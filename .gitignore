@@ -1,5 +1,5 @@
 docs/_build
-docs/api/generated
+docs/generated
 docs/auto_examples
 docs/sg_execution_times.rst
 ncrf.egg-info
@@ -12,12 +12,10 @@ fit_ncrf/*.pickled
 build/
 __pycache__/
 ncrf/__pycache__/
-ncrf/dsyevh3C/__pycache__/
-ncrf/opt.c
-ncrf/dsyevh3C/*.pxd
-ncrf/dsyevh3C/*.cpp
+ncrf-testing-data
 *.html
 ncrf_data
 .pytest_cache
 .DS_Store
+*.ipynb
 */.ipynb_checkpoints/*

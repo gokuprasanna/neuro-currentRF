@@ -1,15 +1,31 @@
+"""FASTA proximal-optimization implementation used inside the NCRF solver.
+
+The higher-level NCRF model constructs the objective for each outer iteration,
+and this module handles the inner forward-backward optimization step that
+updates the temporal response coefficients.
+"""
+
+from __future__ import annotations
+
 # Author: Proloy Das <email:proloyd94@gmail.com>
 # License: BSD (3-clause)
-"""Module implementing the FASTA algorithm"""
 
-import numpy as np
 from math import sqrt
 import time
+from collections.abc import Callable
 
 import logging
 
+import numpy as np
+import numpy.typing as npt
 
-def _next_stepsize(deltax, deltaF):
+FloatArray = npt.NDArray[np.float64]
+ObjectiveFunction = Callable[[FloatArray], float]
+GradientFunction = Callable[[FloatArray], FloatArray]
+ProximalOperator = Callable[[FloatArray, float], FloatArray]
+
+
+def _next_stepsize(deltax: FloatArray, deltaF: FloatArray) -> float:
     """A variation of spectral descent step-size selection: 'adaptive' BB method.
 
     Reference:
@@ -17,17 +33,18 @@ def _next_stepsize(deltax, deltaF):
     B. Zhou, L. Gao, and Y.H. Dai, 'Gradient methods with adaptive step-sizes,'
     Comput. Optim. Appl., vol. 35, pp. 69-86, Sept. 2006
 
-    parameters
+    Parameters
     ----------
-    deltax: ndarray
-        difference between coefs_current and coefs_next
-    deltaF: ndarray
-        difference between grad operator evaluated at coefs_current and coefs_next
+    deltax
+        Difference between the current and next coefficient estimates.
+    deltaF
+        Difference between the gradient evaluated at the current and next
+        coefficient estimates.
 
-    returns
+    Returns
     -------
     float
-        adaptive step-size
+        Adaptive step-size.
     """
     n_deltax = (deltax ** 2).sum()  # linalg.norm(deltax, 'fro') ** 2
     n_deltaF = (deltaF ** 2).sum()  # linalg.norm(deltaF, 'fro') ** 2
@@ -48,56 +65,13 @@ def _next_stepsize(deltax, deltaF):
             return tau_s - 0.5 * tau_m
 
 
-def _compute_residual(deltaf, sg):
-    """Computes residuals"""
+def _compute_residual(deltaf: FloatArray, sg: FloatArray) -> tuple[float, float]:
+    """Compute absolute and relative residuals for the current FASTA step."""
     res = sqrt(((deltaf + sg) ** 2).sum())
     a = sqrt((deltaf ** 2).sum())
     b = sqrt((sg ** 2).sum())
     res_r = res / (max(a, b) + 1e-15)
     return res, res_r
-
-
-def _update_coefs(x, tau, gradfx, prox, f, g, beta, fk):
-    """Non-monotone line search
-
-    parameters
-    ----------
-    x: ndarray
-        current coefficients
-    tau: float
-        step size
-    gradfx: ndarry
-        gradient operator evaluated at current coefficients
-    prox: function handle
-        proximal operator of :math:`g(x)`
-    f: callable
-        smooth differentiable function, :math:`f(x)`
-    g: callable
-        non-smooth function, :math:`g(x)`
-    beta: float
-        backtracking parameter
-    fk: float
-        maximum of previous function values
-
-    returns
-    -------
-    z: ndarray
-        next coefficients
-    """
-    x_hat = x - tau * gradfx
-    z = prox(x_hat, tau)
-    fz = f(z)
-    count = 0
-    while fz > fk + (gradfx * (z - x)).sum() + ((z - x) ** 2).sum() / (2 * tau):
-        # np.square(linalg.norm(z - x, 'fro')) / (2 * tau):
-        count += 1
-        tau = beta * tau
-        x_hat = x - tau * gradfx
-        z = prox(x_hat, tau)
-        fz = f(z)
-
-    sg = (x_hat - z) / tau
-    return z, fz, sg, tau, count
 
 
 class Fasta:
@@ -110,41 +84,34 @@ class Fasta:
 
     Parameters
     ----------
-    f: function handle
+    f
         smooth differentiable function, :math:`f(x)`
-    g: function handle
+    g
         non-smooth convex function, :math:`g(x)`
-    gradf: function handle
+    gradf
         gradient of smooth differentiable function, :math:`\\nabla f(x)`
-    proxg: function handle
+    proxg
         proximal operator of non-smooth convex function
-     :math:`proxg(v, \\lambda) = argmin g(x) + \\frac{1}{2*\\lambda}\|x-v\|^2`
-    beta: float, optional
+        :math:`proxg(v, \\lambda) = argmin g(x) + \\frac{1}{2*\\lambda}\|x-v\|^2`
+    beta
         backtracking parameter
         default is 0.5
-    n_iter: int, optional
+    n_iter
         number of iterations
         default is 1000
 
     Attributes
     ----------
-    coefs: ndvar
-        learned coefficients
-    objective_value: float
-        optimum objective value
-    residuals: list
-        residual values at each iteration
-    initial_stepsize: float, optional
-        created only with verbose=1 option
-    objective: list, optional
-        objective values at each iteration
-        created only with verbose=1 option
-    stepsizes: list, optional
-        stepsizes at each iteration
-        created only with verbose=1 option
-    backtracks: list, optional
-        number of backtracking steps
-        created only with verbose=1 option
+    coefs
+        Learned coefficients.
+    residuals
+        Residual values at each iteration.
+    objective
+        Objective values at each iteration, created only with ``verbose=1``.
+    stepsizes
+        Step sizes at each iteration, created only with ``verbose=1``.
+    backtracks
+        Number of backtracking steps, created only with ``verbose=1``.
 
     Notes
     -----
@@ -168,39 +135,91 @@ class Fasta:
     >>> lsq.learn(x0, verbose=1)
     """
 
-    def __init__(self, f, g, gradf, proxg, beta=0.5, n_iter=1000):
+    def __init__(
+            self,
+            f: ObjectiveFunction,
+            g: ObjectiveFunction,
+            gradf: GradientFunction,
+            proxg: ProximalOperator,
+            beta: float = 0.5,
+            n_iter: int = 1000,
+    ):
         self.f = f
         self.g = g
         self.grad = gradf
         self.prox = proxg
         self.beta = beta
         self.n_iter = n_iter
-        self.residuals = []
-        self._funcValues = []
-        self.coefs_ = None
+        self.residuals: list[float] = []
+        self._funcValues: list[float] = []
+        self.coefs_: FloatArray | None = None
 
-    def __str__(self):
-        return "Fast adaptive shrinkage/thresholding Algorithm instance"
+    def __repr__(self) -> str:
+        beta, n_iter = self.beta, self.n_iter
+        completed_iterations = len(self.residuals)
+        fitted = self.coefs_ is not None
+        return f'<{type(self).__name__}: {beta=}, {n_iter=}, {completed_iterations=}, {fitted=}>'
 
-    def learn(self, coefs_init, tol=1e-2, verbose=True):
-        """fits the model using FASTA algorithm
+    def _update_coefs(
+            self,
+            x: FloatArray,
+            tau: float,
+            gradfx: FloatArray,
+            fk: float,
+    ) -> tuple[FloatArray, float, FloatArray, float, int]:
+        """Non-monotone line search
 
-        parameters
+        Parameters
         ----------
-        coefs_init: ndarray
-            initial guess
+        x
+            Current coefficients.
+        tau
+            step size
+        gradfx
+            Gradient evaluated at the current coefficients.
+        fk
+            maximum of previous function values
 
-        tol: float, optional
+        Returns
+        -------
+        tuple
+            Tuple ``(z, fz, sg, tau, count)`` containing the updated coefficients,
+            objective value, subgradient term, accepted step size, and number of
+            backtracking steps.
+        """
+        x_hat = x - tau * gradfx
+        z = self.prox(x_hat, tau)
+        fz = self.f(z)
+        count = 0
+        while fz > fk + (gradfx * (z - x)).sum() + ((z - x) ** 2).sum() / (2 * tau):
+            # np.square(linalg.norm(z - x, 'fro')) / (2 * tau):
+            count += 1
+            tau = self.beta * tau
+            x_hat = x - tau * gradfx
+            z = self.prox(x_hat, tau)
+            fz = self.f(z)
+
+        sg = (x_hat - z) / tau
+        return z, fz, sg, tau, count
+
+    def learn(
+            self,
+            coefs_init: FloatArray,
+            tol: float = 1e-2,
+            verbose: bool = True,
+    ) -> None:
+        """Fit the coefficients using the FASTA algorithm.
+
+        Parameters
+        ----------
+        coefs_init
+            initial guess
+        tol
             tolerance parameter
             default is 1e-8
-
-        verbose: {0,1}
+        verbose
             verbosity of the method : 1 will display informations while 0 will display nothing
             default = 0
-
-        returns
-        -------
-        self
         """
         logger = logging.getLogger("FASTA")
         coefs_current = np.copy(coefs_init)
@@ -214,16 +233,14 @@ class Fasta:
         if verbose:
             self.objective = []
             self.objective.append(self._funcValues[-1] + self.g(coefs_current))
-            self.initial_stepsize = np.copy(tau_current)
             self.stepsizes = []
             self.backtracks = []
 
         start = time.time()
         logger.debug("Iteration \t objective value \t step-size \t backtracking steps taken \t residual")
         for i in range(self.n_iter):
-            coefs_next, objective_next, sub_grad, tau, n_backtracks = _update_coefs(coefs_current, tau_current,
-                                                                                    grad_current, self.prox, self.f,
-                                                                                    self.g, self.beta, max(self._funcValues))
+            coefs_next, objective_next, sub_grad, tau, n_backtracks = self._update_coefs(
+                coefs_current, tau_current, grad_current, max(self._funcValues))
 
             self._funcValues.append(objective_next)
 
@@ -251,13 +268,12 @@ class Fasta:
 
             if tau_next == 0 or min(residual_n, residual_r) < tol:  # convergence reached
                 break
-            elif tau_next < 0:  # non-convex probelms ->  negative stepsize -> use the previous value
+            elif tau_next < 0:  # non-convex problems ->  negative stepsize -> use the previous value
                 tau_current = tau
             else:
                 tau_current = tau_next
 
         end = time.time()
         self.coefs_ = coefs_current
-        self.objective_value = objective_next + self.g(coefs_current)
         if verbose:
-            logger.debug(f"total time elapsed : {end - start}s")
+            logger.debug(f"total time elapsed : {end - start:.3f} s")
